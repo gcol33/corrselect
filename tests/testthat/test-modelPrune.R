@@ -2724,12 +2724,37 @@ test_that("modelPrune retains terms contained in a force_in interaction", {
   )
 })
 
+test_that("modelPrune removes a free term with an infinite score before a held finite one", {
+  set.seed(1)
+  n <- 200
+  df <- data.frame(x1 = rnorm(n), x2 = rnorm(n))
+  df$x4 <- df$x1 + rnorm(n, sd = 0.05)
+  df$x5 <- df$x4
+  df$y <- rnorm(n)
+
+  # x4 and x5 are identical (condition index Inf); x1 has a finite score over
+  # the limit but is held by x1:x2. Removing the two free terms is enough.
+  prune <- function(...) {
+    modelPrune(y ~ x1 * x2 + x4 + x5, data = df, criterion = "condition_number", ...)
+  }
+  for (res in list(prune(), prune(force_in = "x1:x2"))) {
+    expect_equal(attr(res, "removed_vars"), c("x5", "x4"))
+    expect_equal(attr(res, "selected_vars"), c("x1", "x2", "x1:x2"))
+  }
+})
+
+test_that("modelPrune reports a formula without predictors", {
+  expect_error(modelPrune(mpg ~ 1, data = mtcars), "no fixed-effect predictors")
+  expect_error(modelPrune(mpg ~ offset(wt), data = mtcars), "no fixed-effect predictors")
+})
+
 test_that(".select_term_to_remove follows drop.scope()", {
   parsed <- corrselect:::.parse_formula(y ~ a * b + c, data.frame(y = 1, a = 1, b = 1, c = 1))
   terms_all <- parsed$fixed_effects
   diag_all <- c(a = 9, b = 8, c = 7, "a:b" = 2)
   pick <- function(violations, force_in = NULL, contained_in = parsed$contained_in) {
-    corrselect:::.select_term_to_remove(violations, diag_all, terms_all, force_in, contained_in)
+    candidates <- names(violations)[corrselect:::.worst_first(violations)]
+    corrselect:::.select_term_to_remove(candidates, diag_all, terms_all, force_in, contained_in)
   }
 
   expect_setequal(drop.scope(y ~ a * b + c), c("c", "a:b"))

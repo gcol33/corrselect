@@ -447,26 +447,19 @@ modelPrune <- function(
       break
     }
 
-    # Find violations (exclude NA and Inf values)
-    valid_diagnostics <- diagnostics[!is.na(diagnostics) & is.finite(diagnostics)]
-    violations <- valid_diagnostics[valid_diagnostics > limit]
+    # Finite scores over the limit come first, worst first; undefined and
+    # infinite scores, which cannot be ranked against them, follow.
+    finite <- is.finite(diagnostics)
+    violations <- diagnostics[finite & diagnostics > limit]
+    undefined <- diagnostics[!finite]
+    candidates <- c(names(violations)[.worst_first(violations)],
+                    names(undefined)[.worst_first(undefined)])
+    if (length(candidates) == 0L) break
 
-    if (length(violations) == 0) {
-      # Check if there are any NA or Inf diagnostics that we need to handle
-      invalid_diagnostics <- diagnostics[is.na(diagnostics) | is.infinite(diagnostics)]
-      if (length(invalid_diagnostics) > 0) {
-        # Remove variables with invalid diagnostics
-        violations <- invalid_diagnostics
-      } else {
-        # All diagnostics satisfy threshold
-        break
-      }
-    }
-
-    # Term to remove: the worst violating term that may leave the model, or
-    # the interaction that has to leave before it can.
+    # Term to remove: the first candidate that may leave the model, or the
+    # interaction that has to leave before it can.
     worst_var <- .select_term_to_remove(
-      violations, diagnostics, current_fixed, force_in,
+      candidates, diagnostics, current_fixed, force_in,
       if (marginality) parsed$contained_in
     )
 
@@ -583,10 +576,13 @@ modelPrune <- function(
   # contained_in[a, b] is TRUE when fixed-effect term `a` is marginal to term
   # `b`: every variable of `a` also appears in `b` (x1 in x1:x2). Read from
   # the terms object's variable-by-term incidence matrix, as
-  # stats::drop.scope() does.
-  incidence <- attr(terms_obj, "factors")[, fixed_effects, drop = FALSE] > 0
-  contained_in <- crossprod(incidence * 1) == colSums(incidence)
-  diag(contained_in) <- FALSE
+  # stats::drop.scope() does; a formula without terms (`y ~ 1`) has none.
+  contained_in <- matrix(logical(0), 0L, 0L)
+  if (length(fixed_effects) > 0L) {
+    incidence <- attr(terms_obj, "factors")[, fixed_effects, drop = FALSE] > 0
+    contained_in <- crossprod(incidence * 1) == colSums(incidence)
+    diag(contained_in) <- FALSE
+  }
 
   list(
     response = response,
@@ -650,10 +646,10 @@ modelPrune <- function(
 #' Picks the term the pruning loop removes next, or NULL when none of the
 #' violating terms can leave the model.
 #'
-#' `violations` holds the diagnostics of the terms over the limit and
-#' `diagnostics` those of every term in `current_fixed`, both in formula
-#' order. Terms named in `force_in` never leave. With `contained_in = NULL`
-#' the worst violating term is returned.
+#' `candidates` names the violating terms, worst first, and `diagnostics`
+#' holds the scores of every term in `current_fixed`, in formula order. Terms
+#' named in `force_in` never leave. With `contained_in = NULL` the worst
+#' violating term is returned.
 #'
 #' With `contained_in` supplied (the term containment matrix from
 #' .parse_formula()), a term marginal to another term still in the model
@@ -664,9 +660,9 @@ modelPrune <- function(
 #' other remaining term, the one with the worst diagnostic is returned. A
 #' violating term held by a `force_in` interaction is passed over.
 #' @noRd
-.select_term_to_remove <- function(violations, diagnostics, current_fixed, force_in,
+.select_term_to_remove <- function(candidates, diagnostics, current_fixed, force_in,
                                    contained_in = NULL) {
-  candidates <- setdiff(names(violations)[.worst_first(violations)], force_in)
+  candidates <- setdiff(candidates, force_in)
   if (is.null(contained_in)) {
     return(if (length(candidates) > 0L) candidates[1L])
   }
