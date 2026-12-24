@@ -66,7 +66,9 @@ pruning continues until all diagnostics are below the limit or no more
 removable predictors remain.}
 
 \item{...}{Additional arguments passed to the modeling function (e.g., \code{family}
-for glm/glmer, control parameters for lme4/glmmTMB).}
+for glm/glmer, control parameters for lme4/glmmTMB). They are evaluated
+before being passed on, so \code{weights}, \code{subset} and \code{offset} are given as
+vectors (\code{weights = data$w}), not as bare column names.}
 }
 \value{
 A data.frame containing only the retained fixed-effect predictors

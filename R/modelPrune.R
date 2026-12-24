@@ -42,7 +42,9 @@
 #'   pruning continues until all diagnostics are below the limit or no more
 #'   removable predictors remain.
 #' @param ... Additional arguments passed to the modeling function (e.g., `family`
-#'   for glm/glmer, control parameters for lme4/glmmTMB).
+#'   for glm/glmer, control parameters for lme4/glmmTMB). They are evaluated
+#'   before being passed on, so `weights`, `subset` and `offset` are given as
+#'   vectors (`weights = data$w`), not as bare column names.
 #'
 #' @return A data.frame containing only the retained fixed-effect predictors
 #'   (and response), plus any random-effect grouping/slope variables for
@@ -328,7 +330,10 @@ modelPrune <- function(
   # ===========================================================================
 
   current_fixed <- fixed_effects
-  current_formula <- .rebuild_formula(response_var, current_fixed, parsed$random_effects)
+  current_formula <- .rebuild_formula(
+    response_var, current_fixed, parsed$random_effects,
+    offsets = parsed$offsets, has_intercept = parsed$has_intercept, env = parsed$env
+  )
 
   fit_result <- .fit_model(current_formula, data, engine, ...)
   model <- fit_result$model
@@ -443,7 +448,10 @@ modelPrune <- function(
     removed_vars <- c(removed_vars, worst_var)
 
     # Refit model
-    current_formula <- .rebuild_formula(response_var, current_fixed, parsed$random_effects)
+    current_formula <- .rebuild_formula(
+      response_var, current_fixed, parsed$random_effects,
+      offsets = parsed$offsets, has_intercept = parsed$has_intercept, env = parsed$env
+    )
     fit_result <- .fit_model(current_formula, data, engine, ...)
     model <- fit_result$model
 
@@ -468,7 +476,11 @@ modelPrune <- function(
   # the returned data.frame, not just via `attr(., "final_model")`.
   fixed_vars <- unique(unlist(lapply(current_fixed, function(term) all.vars(str2lang(term)))))
   random_vars <- unique(unlist(lapply(parsed$random_effects, function(term) all.vars(str2lang(term)))))
-  all_vars <- unique(c(response_vars, fixed_vars, random_vars))
+  offset_vars <- unique(unlist(lapply(parsed$offsets, function(term) all.vars(str2lang(term)))))
+  # A formula may also reference objects that live outside `data` (a vector
+  # or a constant in the formula's environment); only columns of `data` can
+  # be returned.
+  all_vars <- intersect(unique(c(response_vars, fixed_vars, random_vars, offset_vars)), names(data))
   data_pruned <- data[, all_vars, drop = FALSE]
 
   # Add attributes
@@ -512,18 +524,37 @@ modelPrune <- function(
   random_effects <- all_terms[is_random]
   fixed_effects <- all_terms[!is_random]
 
+  # offset() terms and a removed intercept are part of the model the caller
+  # specified but are not term labels, so they are recorded separately and
+  # carried into every refit by .rebuild_formula(). attr(, "offset") indexes
+  # attr(, "variables"), whose first element is the `list` call head.
+  offset_idx <- attr(terms_obj, "offset")
+  offsets <- vapply(
+    as.list(attr(terms_obj, "variables"))[-1L][offset_idx],
+    function(v) paste(deparse(v, width.cutoff = 500L), collapse = " "),
+    character(1)
+  )
+
   list(
     response = response,
     response_vars = response_vars,
     fixed_effects = fixed_effects,
     random_effects = random_effects,
-    has_random = length(random_effects) > 0
+    has_random = length(random_effects) > 0,
+    offsets = offsets,
+    has_intercept = attr(terms_obj, "intercept") == 1L,
+    env = environment(formula)
   )
 }
 
-#' Rebuild formula from components
+#' Rebuild formula from components. Everything other than `fixed_effects`
+#' (response, random effects, offset() terms, a removed intercept, the
+#' formula environment) is carried over from the caller's formula unchanged,
+#' so a refit differs from the caller's model only in the pruned terms.
 #' @noRd
-.rebuild_formula <- function(response, fixed_effects, random_effects = NULL) {
+.rebuild_formula <- function(response, fixed_effects, random_effects = NULL,
+                             offsets = character(), has_intercept = TRUE,
+                             env = parent.frame()) {
   if (length(fixed_effects) == 0) {
     stop("Cannot build formula with no fixed effects")
   }
@@ -545,8 +576,12 @@ modelPrune <- function(
     rhs <- paste(c(rhs, paste0("(", random_effects, ")")), collapse = " + ")
   }
 
-  # Build formula
-  as.formula(paste(response, "~", rhs))
+  rhs <- paste(c(if (!has_intercept) "0", rhs, offsets), collapse = " + ")
+
+  # The rebuilt formula keeps the caller's formula environment: model-frame
+  # construction looks up anything not found in `data` (a user-defined
+  # transformation function, a vector outside `data`) there.
+  as.formula(paste(response, "~", rhs), env = env)
 }
 
 #' Fit model using specified engine
@@ -562,12 +597,15 @@ modelPrune <- function(
       engine$fit(formula, data, ...)
     } else {
       # Built-in engine
-      switch(engine,
-        lm = stats::lm(formula, data = data, ...),
-        glm = stats::glm(formula, data = data, ...),
-        lme4 = .fit_lme4(formula, data, ...),
-        glmmTMB = glmmTMB::glmmTMB(formula, data = data, ...)
+      dots <- list(...)
+      fitter <- switch(engine,
+        lm = quote(stats::lm),
+        glm = quote(stats::glm),
+        # glmer for GLMMs (a `family` was supplied), lmer for LMMs
+        lme4 = if ("family" %in% names(dots)) quote(lme4::glmer) else quote(lme4::lmer),
+        glmmTMB = quote(glmmTMB::glmmTMB)
       )
+      .call_fitter(fitter, formula, data, dots)
     }
   }, error = function(e) {
     stop(sprintf("Model fitting with engine '%s' failed: %s", engine_name, e$message))
@@ -576,18 +614,39 @@ modelPrune <- function(
   list(model = model)
 }
 
-#' Fit lme4 model (lmer or glmer based on family argument)
+#' Calls a built-in fitting function (`fitter`, a quoted `pkg::fun`) on
+#' `formula` and `data`, forwarding the already-evaluated `dots`.
+#'
+#' The fitting functions build their model frame by re-evaluating their own
+#' matched call, and `model.frame()` evaluates the arguments that belong to
+#' the model frame (`weights`, `subset`, `na.action`, `offset`) in `data` and
+#' then in the formula's environment. A `...` argument forwarded as
+#' `fitter(formula, data = data, ...)` reaches that evaluation as `..1`, which
+#' has no meaning in the formula's environment. The call is therefore built
+#' with each forwarded argument written as an element of `.fit_dots`, a
+#' variable placed in an environment that sits between the formula and its
+#' original environment, where both evaluations can resolve it.
 #' @noRd
-.fit_lme4 <- function(formula, data, ...) {
-  dots <- list(...)
+.call_fitter <- function(fitter, formula, data, dots) {
+  call_env <- new.env(parent = environment(formula))
 
-  if ("family" %in% names(dots)) {
-    # Use glmer for GLMMs
-    lme4::glmer(formula, data = data, ...)
-  } else {
-    # Use lmer for LMMs
-    lme4::lmer(formula, data = data, ...)
+  if (length(dots) > 0L) {
+    dots_env <- new.env(parent = environment(formula))
+    dots_env$.fit_dots <- dots
+    environment(formula) <- dots_env
+    parent.env(call_env) <- dots_env
   }
+
+  call_env$.fit_formula <- formula
+  call_env$.fit_data <- data
+
+  dot_args <- lapply(seq_along(dots), function(i) bquote(.fit_dots[[.(i)]]))
+  names(dot_args) <- names(dots)
+
+  eval(
+    as.call(c(list(fitter, formula = quote(.fit_formula), data = quote(.fit_data)), dot_args)),
+    call_env
+  )
 }
 
 #' Compute diagnostics for fixed effects
@@ -812,6 +871,21 @@ modelPrune <- function(
   colnames(X)[assign_vec == term_idx]
 }
 
+#' Design matrix used for the collinearity diagnostics of a model whose
+#' formula removes the intercept. Without an intercept, `model.matrix()`
+#' codes the first factor with one indicator column per level; those columns
+#' sum to a constant, so after the centering both diagnostics apply they are
+#' exactly linearly dependent and every predictor would score `Inf`. The
+#' diagnostics are therefore computed on the coding the same terms get with
+#' an intercept (`matrix_as_fitted` is returned unchanged when the model has
+#' one), which measures collinearity among the predictors themselves.
+#' @noRd
+.model_matrix_with_intercept <- function(model_terms, frame, matrix_as_fitted) {
+  if (attr(model_terms, "intercept") == 1L) return(matrix_as_fitted)
+  attr(model_terms, "intercept") <- 1L
+  stats::model.matrix(model_terms, frame)
+}
+
 #' Extract fixed-effects design matrix from model
 #' @noRd
 .extract_design_matrix <- function(model, engine) {
@@ -822,10 +896,13 @@ modelPrune <- function(
   X <- switch(engine,
     lm = ,
     glm = ,
-    lme4 = stats::model.matrix(model),
+    lme4 = .model_matrix_with_intercept(stats::terms(model), stats::model.frame(model),
+                                        stats::model.matrix(model)),
     glmmTMB = {
       # For glmmTMB, extract conditional component design matrix
-      stats::model.matrix(model$modelInfo$terms$cond$fixed, model$frame)
+      fixed_terms <- stats::terms(model$modelInfo$terms$cond$fixed)
+      .model_matrix_with_intercept(fixed_terms, model$frame,
+                                   stats::model.matrix(fixed_terms, model$frame))
     },
     # Default case for unrecognized engines
     {

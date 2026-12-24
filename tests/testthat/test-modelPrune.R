@@ -2491,3 +2491,77 @@ test_that("modelPrune recovers the single non-collinear predictor across seeds",
   }
   expect_equal(recovered, n_trials)
 })
+
+test_that("modelPrune keeps offset() terms in every refit and in the returned data", {
+  set.seed(301)
+  n <- 80
+  df <- data.frame(x1 = rnorm(n), x2 = rnorm(n), exposure = runif(n, 1, 5))
+  df$y <- rpois(n, df$exposure * exp(0.3 * df$x1))
+
+  res <- modelPrune(y ~ x1 + x2 + offset(log(exposure)), data = df,
+                    engine = "glm", family = poisson)
+  ref <- glm(y ~ x1 + x2 + offset(log(exposure)), family = poisson, data = df)
+
+  expect_equal(coef(attr(res, "final_model")), coef(ref))
+  expect_true("exposure" %in% names(res))
+})
+
+test_that("modelPrune keeps a removed intercept in every refit", {
+  set.seed(302)
+  n <- 60
+  df <- data.frame(x1 = rnorm(n), x2 = rnorm(n),
+                   f = factor(rep(c("a", "b", "c"), length.out = n)))
+  df$y <- 2 * df$x1 + df$x2 + rnorm(n)
+
+  for (f in list(y ~ 0 + x1 + x2, y ~ x1 + x2 - 1)) {
+    final <- attr(modelPrune(f, data = df), "final_model")
+    expect_equal(coef(final), coef(lm(y ~ 0 + x1 + x2, data = df)))
+  }
+
+  # Without an intercept the first factor is coded with one indicator per
+  # level; the diagnostics must not read that coding as perfect collinearity.
+  res <- modelPrune(y ~ 0 + f + x1 + x2, data = df, limit = 5)
+  expect_equal(attr(res, "selected_vars"), c("f", "x1", "x2"))
+  expect_equal(coef(attr(res, "final_model")), coef(lm(y ~ 0 + f + x1 + x2, data = df)))
+  res_cn <- modelPrune(y ~ 0 + f + x1 + x2, data = df,
+                       criterion = "condition_number", limit = 10)
+  expect_equal(attr(res_cn, "selected_vars"), c("f", "x1", "x2"))
+})
+
+test_that("modelPrune forwards model-frame arguments in ... to the built-in engines", {
+  w <- mtcars$wt
+  res <- modelPrune(mpg ~ cyl + disp + hp, data = mtcars, weights = w)
+  kept <- attr(res, "selected_vars")
+  ref <- lm(reformulate(kept, "mpg"), data = mtcars, weights = w)
+  expect_equal(coef(attr(res, "final_model")), coef(ref))
+
+  res_glm <- modelPrune(mpg ~ cyl + disp + hp, data = mtcars, engine = "glm",
+                        family = gaussian, weights = w)
+  expect_equal(coef(attr(res_glm, "final_model")), coef(ref))
+
+  res_sub <- modelPrune(mpg ~ cyl + disp + hp, data = mtcars, subset = mtcars$cyl > 4)
+  expect_equal(nobs(attr(res_sub, "final_model")), sum(mtcars$cyl > 4))
+
+  skip_if_not_installed("lme4")
+  sleep <- lme4::sleepstudy
+  set.seed(303)
+  sleep$x2 <- rnorm(nrow(sleep))
+  w_sleep <- runif(nrow(sleep), 0.5, 2)
+  res_lmer <- modelPrune(Reaction ~ Days + x2 + (1 | Subject), data = sleep,
+                         engine = "lme4", weights = w_sleep)
+  ref_lmer <- lme4::lmer(Reaction ~ Days + x2 + (1 | Subject), data = sleep,
+                         weights = w_sleep)
+  expect_equal(lme4::fixef(attr(res_lmer, "final_model")), lme4::fixef(ref_lmer))
+})
+
+test_that("modelPrune evaluates the formula in the caller's formula environment", {
+  run <- function() {
+    half <- function(x) x / 2
+    outside <- seq_len(nrow(mtcars)) %% 5
+    modelPrune(mpg ~ half(disp) + hp + outside, data = mtcars)
+  }
+  res <- run()
+  expect_equal(attr(res, "selected_vars"), c("half(disp)", "hp", "outside"))
+  # `outside` is not a column of `data`, so it cannot be returned
+  expect_equal(names(res), c("mpg", "disp", "hp"))
+})
