@@ -34,7 +34,10 @@ May include random effects for mixed models (e.g., \code{y ~ x1 + x2 + (1|group)
 
 \strong{Custom engine} (named list with required components):
 \itemize{
-\item \code{fit}: function(formula, data, ...) that returns a fitted model object
+\item \code{fit}: function(formula, data, ...) that returns a fitted model object.
+\code{formula} is the caller's formula with the pruned terms left out:
+\code{offset()} terms, random-effect terms and a removed intercept (written
+as a leading \verb{0 +}) are passed on in every fit
 \item \code{diagnostics}: function(model, fixed_effects) that returns a named numeric vector
 of diagnostic scores (one per fixed effect, higher values = worse)
 \item \code{name} (optional): character string used in error messages (default: "custom")
@@ -87,7 +90,10 @@ mixed-model engines. The result has the following attributes:
 \item{engine}{Character string indicating which engine was used (for custom engines, this is the engine's \code{name} field)}
 \item{criterion}{Character string indicating which criterion was used}
 \item{limit}{The threshold value used}
-\item{final_model}{The final fitted model object (optional)}
+\item{final_model}{The final fitted model object. For built-in engines
+its call is written in terms of the caller's own \code{data} and \code{...}
+arguments, so \code{update()}, \code{drop1()} and \code{step()} work on it as on a
+model fitted directly}
 }
 }
 \description{
@@ -115,6 +121,14 @@ exactly as specified in the original formula.
 \strong{VIF Computation}: Variance Inflation Factors are computed from the
 fixed-effects design matrix. For categorical predictors, VIF represents
 the inflation for the entire factor (not individual dummy variables).
+
+\strong{Models Without an Intercept}: For a formula that removes the intercept
+(\code{y ~ 0 + x1 + x2}), the model is fitted without it, but both criteria are
+computed as if it were present: from centered predictors, with factors
+coded by contrasts. The scores therefore equal those of the same formula
+with an intercept and measure collinearity among the predictors only. They
+are not the uncentered variance inflation of the no-intercept coefficients,
+which also grows with the distance of the predictor means from zero.
 
 \strong{Condition Number Computation}: The fixed-effects design matrix is
 centered and scaled (\code{scale(X, center = TRUE, scale = TRUE)}) and

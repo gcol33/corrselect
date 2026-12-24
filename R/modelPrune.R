@@ -17,7 +17,10 @@
 #'   - `"glmmTMB"`: Generalized linear mixed models via `glmmTMB::glmmTMB()` (requires glmmTMB package)
 #'
 #'   **Custom engine** (named list with required components):
-#'   - `fit`: function(formula, data, ...) that returns a fitted model object
+#'   - `fit`: function(formula, data, ...) that returns a fitted model object.
+#'     `formula` is the caller's formula with the pruned terms left out:
+#'     `offset()` terms, random-effect terms and a removed intercept (written
+#'     as a leading `0 +`) are passed on in every fit
 #'   - `diagnostics`: function(model, fixed_effects) that returns a named numeric vector
 #'     of diagnostic scores (one per fixed effect, higher values = worse)
 #'   - `name` (optional): character string used in error messages (default: "custom")
@@ -60,7 +63,10 @@
 #'     \item{engine}{Character string indicating which engine was used (for custom engines, this is the engine's `name` field)}
 #'     \item{criterion}{Character string indicating which criterion was used}
 #'     \item{limit}{The threshold value used}
-#'     \item{final_model}{The final fitted model object (optional)}
+#'     \item{final_model}{The final fitted model object. For built-in engines
+#'       its call is written in terms of the caller's own `data` and `...`
+#'       arguments, so `update()`, `drop1()` and `step()` work on it as on a
+#'       model fitted directly}
 #'   }
 #'
 #' @details
@@ -80,6 +86,14 @@
 #' **VIF Computation**: Variance Inflation Factors are computed from the
 #' fixed-effects design matrix. For categorical predictors, VIF represents
 #' the inflation for the entire factor (not individual dummy variables).
+#'
+#' **Models Without an Intercept**: For a formula that removes the intercept
+#' (`y ~ 0 + x1 + x2`), the model is fitted without it, but both criteria are
+#' computed as if it were present: from centered predictors, with factors
+#' coded by contrasts. The scores therefore equal those of the same formula
+#' with an intercept and measure collinearity among the predictors only. They
+#' are not the uncentered variance inflation of the no-intercept coefficients,
+#' which also grows with the distance of the predictor means from zero.
 #'
 #' **Condition Number Computation**: The fixed-effects design matrix is
 #' centered and scaled (`scale(X, center = TRUE, scale = TRUE)`) and
@@ -308,6 +322,7 @@ modelPrune <- function(
   dot_exprs <- as.list(substitute(list(...)))[-1L]
   dots <- vector("list", length(dot_exprs))
   names(dots) <- names(dot_exprs)
+  data_expr <- substitute(data)
   for (i in seq_along(dot_exprs)) {
     in_data <- !is.null(names(dot_exprs)) &&
       names(dot_exprs)[i] %in% .model_frame_args &&
@@ -377,7 +392,7 @@ modelPrune <- function(
     offsets = parsed$offsets, has_intercept = parsed$has_intercept, env = parsed$env
   )
 
-  fit_result <- .fit_model(current_formula, data, engine, dots)
+  fit_result <- .fit_model(current_formula, data, engine, dots, data_expr, dot_exprs)
   model <- fit_result$model
 
   # ===========================================================================
@@ -482,7 +497,7 @@ modelPrune <- function(
       response_var, current_fixed, parsed$random_effects,
       offsets = parsed$offsets, has_intercept = parsed$has_intercept, env = parsed$env
     )
-    fit_result <- .fit_model(current_formula, data, engine, dots)
+    fit_result <- .fit_model(current_formula, data, engine, dots, data_expr, dot_exprs)
     model <- fit_result$model
 
     # Recompute diagnostics
@@ -692,9 +707,12 @@ modelPrune <- function(
 }
 
 #' Fit model using specified engine. `dots` holds the already-evaluated
-#' additional arguments for the fitting function.
+#' additional arguments for the fitting function; `data_expr` and `dot_exprs`
+#' are the expressions the caller wrote for `data` and for each of `dots`,
+#' which a built-in engine's model records in its call.
 #' @noRd
-.fit_model <- function(formula, data, engine, dots = list()) {
+.fit_model <- function(formula, data, engine, dots = list(),
+                       data_expr = substitute(data), dot_exprs = dots) {
   # Determine if custom engine
   is_custom <- is.list(engine)
   engine_name <- if (is_custom) engine$name else engine
@@ -713,7 +731,8 @@ modelPrune <- function(
         lme4 = if ("family" %in% names(dots)) quote(lme4::glmer) else quote(lme4::lmer),
         glmmTMB = quote(glmmTMB::glmmTMB)
       )
-      .call_fitter(fitter, formula, data, dots)
+      .restore_call(.call_fitter(fitter, formula, data, dots),
+                    formula, data_expr, dot_exprs)
     }
   }, error = function(e) {
     stop(sprintf("Model fitting with engine '%s' failed: %s", engine_name, e$message))
@@ -733,16 +752,15 @@ modelPrune <- function(
 #' then in the formula's environment. A `...` argument forwarded as
 #' `fitter(formula, data = data, ...)` reaches that evaluation as `..1`, which
 #' has no meaning in the formula's environment. The call is therefore built
-#' with each forwarded argument written as an element of `.fit_dots`, a
-#' variable placed in an environment that sits between the formula and its
-#' original environment, where both evaluations can resolve it.
+#' with each forwarded argument written as a variable (see .dot_symbols())
+#' placed in an environment that sits between the formula and its original
+#' environment, where both evaluations can resolve it.
 #' @noRd
 .call_fitter <- function(fitter, formula, data, dots, arg_names = c("formula", "data")) {
   call_env <- new.env(parent = environment(formula))
 
   if (length(dots) > 0L) {
-    dots_env <- new.env(parent = environment(formula))
-    dots_env$.fit_dots <- dots
+    dots_env <- list2env(setNames(dots, .dot_symbols(dots)), parent = environment(formula))
     environment(formula) <- dots_env
     parent.env(call_env) <- dots_env
   }
@@ -754,11 +772,36 @@ modelPrune <- function(
     fitter <- quote(.fit_fun)
   }
 
-  dot_args <- lapply(seq_along(dots), function(i) bquote(.fit_dots[[.(i)]]))
-  names(dot_args) <- names(dots)
+  dot_args <- setNames(lapply(.dot_symbols(dots), as.name), names(dots))
 
   model_args <- setNames(list(quote(.fit_formula), quote(.fit_data)), arg_names)
   eval(as.call(c(list(fitter), model_args, dot_args)), call_env)
+}
+
+#' Variable names under which .call_fitter() passes each forwarded argument.
+#' @noRd
+.dot_symbols <- function(dots) sprintf(".fit_dot%d", seq_along(dots))
+
+#' Rewrites the call a model fitted by .call_fitter() has recorded, replacing
+#' the variables .call_fitter() passes its arguments in by `formula` and the
+#' expressions the caller wrote. `update()`, `step()` and `model.frame()`
+#' re-evaluate that call outside .call_fitter(), where only the caller's
+#' expressions have a meaning.
+#' @noRd
+.restore_call <- function(model, formula, data_expr, dot_exprs) {
+  written <- c(list(.fit_data = data_expr),
+               setNames(dot_exprs, .dot_symbols(dot_exprs)))
+  args <- lapply(as.list(stats::getCall(model)), function(arg) {
+    if (is.symbol(arg) && as.character(arg) %in% names(written)) {
+      written[[as.character(arg)]]
+    } else {
+      arg
+    }
+  })
+  args$formula <- formula
+
+  if (isS4(model)) model@call <- as.call(args) else model$call <- as.call(args)
+  model
 }
 
 #' Compute diagnostics for fixed effects
@@ -1008,12 +1051,14 @@ modelPrune <- function(
 #' exactly linearly dependent and every predictor would score `Inf`. The
 #' diagnostics are therefore computed on the coding the same terms get with
 #' an intercept (`matrix_as_fitted` is returned unchanged when the model has
-#' one), which measures collinearity among the predictors themselves.
+#' one), which measures collinearity among the predictors themselves. The
+#' contrasts of the fit are kept, since condition indices depend on them.
 #' @noRd
 .model_matrix_with_intercept <- function(model_terms, frame, matrix_as_fitted) {
   if (attr(model_terms, "intercept") == 1L) return(matrix_as_fitted)
   attr(model_terms, "intercept") <- 1L
-  stats::model.matrix(model_terms, frame)
+  stats::model.matrix(model_terms, frame,
+                      contrasts.arg = attr(matrix_as_fitted, "contrasts"))
 }
 
 #' Extract fixed-effects design matrix from model
@@ -1032,7 +1077,8 @@ modelPrune <- function(
       # For glmmTMB, extract conditional component design matrix
       fixed_terms <- stats::terms(model$modelInfo$terms$cond$fixed)
       .model_matrix_with_intercept(fixed_terms, model$frame,
-                                   stats::model.matrix(fixed_terms, model$frame))
+                                   stats::model.matrix(fixed_terms, model$frame,
+                                                       contrasts.arg = model$modelInfo$contrasts))
     },
     # Default case for unrecognized engines
     {

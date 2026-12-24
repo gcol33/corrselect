@@ -2742,3 +2742,100 @@ test_that(".select_term_to_remove follows drop.scope()", {
   expect_equal(pick(c(a = 5, b = 5, c = 5), contained_in = NULL), "c")
   expect_equal(pick(c(a = NA, b = Inf, c = 5)[1:2], contained_in = NULL), "b")
 })
+
+test_that("modelPrune's final_model carries the caller's call and can be updated", {
+  df <- mtcars
+  df$w <- seq(0.5, 2, length.out = nrow(df))
+
+  final <- attr(modelPrune(mpg ~ cyl + disp + hp + wt, data = df, limit = 50,
+                           weights = w, subset = cyl > 4), "final_model")
+  ref <- lm(mpg ~ cyl + disp + hp + wt, data = df, weights = w, subset = cyl > 4)
+  expect_equal(as.list(final$call)[-1][c("data", "weights", "subset")],
+               as.list(ref$call)[-1][c("data", "weights", "subset")])
+  expect_equal(formula(final$call), formula(ref), ignore_attr = TRUE)
+  expect_equal(coef(update(final, . ~ . - wt)), coef(update(ref, . ~ . - wt)))
+  expect_equal(coef(update(final, weights = NULL)), coef(update(ref, weights = NULL)))
+  expect_equal(coef(step(final, trace = 0)), coef(step(ref, trace = 0)))
+
+  final_glm <- attr(modelPrune(vs ~ mpg + wt + hp, data = df, engine = "glm",
+                               family = binomial()), "final_model")
+  ref_glm <- glm(formula(final_glm), family = binomial(), data = df)
+  expect_equal(coef(update(final_glm, . ~ . - hp)), coef(update(ref_glm, . ~ . - hp)))
+})
+
+test_that("modelPrune's final_model can be updated for mixed-model engines", {
+  skip_if_not_installed("lme4")
+  sleep <- lme4::sleepstudy
+  set.seed(306)
+  sleep$x2 <- rnorm(nrow(sleep))
+  final <- attr(modelPrune(Reaction ~ Days + x2 + (1 | Subject), data = sleep,
+                           engine = "lme4", REML = FALSE), "final_model")
+  ref <- lme4::lmer(Reaction ~ Days + (1 | Subject), data = sleep, REML = FALSE)
+  expect_equal(lme4::fixef(update(final, . ~ . - x2)), lme4::fixef(ref))
+
+  skip_if_not_installed("glmmTMB")
+  final_tmb <- attr(modelPrune(Reaction ~ Days + x2 + (1 | Subject), data = sleep,
+                               engine = "glmmTMB"), "final_model")
+  ref_tmb <- glmmTMB::glmmTMB(Reaction ~ Days + (1 | Subject), data = sleep)
+  expect_equal(glmmTMB::fixef(update(final_tmb, . ~ . - x2))$cond,
+               glmmTMB::fixef(ref_tmb)$cond, tolerance = 1e-5)
+})
+
+test_that("modelPrune works on fits that do not store their model frame", {
+  df <- mtcars
+  df$w <- seq(0.5, 2, length.out = nrow(df))
+  expect_equal(
+    attr(modelPrune(mpg ~ cyl + disp + hp + wt, data = df, weights = w, model = FALSE),
+         "selected_vars"),
+    attr(modelPrune(mpg ~ cyl + disp + hp + wt, data = df, weights = w), "selected_vars")
+  )
+})
+
+test_that("diagnostics of a no-intercept model equal those of the same terms with an intercept", {
+  df <- transform(mtcars, f = factor(cyl), h = factor(gear))
+  codings <- list(NULL, list(f = "contr.sum", h = "contr.helmert"))
+  for (rhs in c("wt + hp", "f + h + wt", "f:wt + hp", "poly(hp, 2) + f")) {
+    with_int <- as.formula(paste("mpg ~", rhs))
+    without <- as.formula(paste("mpg ~ 0 +", rhs))
+    effects <- attr(terms(with_int), "term.labels")
+    for (coding in if (rhs == "f + h + wt") codings else codings[1]) {
+      for (criterion in c("vif", "condition_number")) {
+        score <- function(f) {
+          corrselect:::.compute_diagnostics(lm(f, data = df, contrasts = coding),
+                                            "lm", criterion, effects)
+        }
+        expect_equal(score(without), score(with_int), info = paste(rhs, criterion))
+      }
+    }
+  }
+})
+
+test_that("condition indices use the contrasts of a glmmTMB fit", {
+  skip_if_not_installed("glmmTMB")
+  df <- transform(mtcars, f = factor(cyl))
+  coding <- list(f = "contr.sum")
+  score <- function(model, engine) {
+    corrselect:::.compute_diagnostics(model, engine, "condition_number", c("f", "wt"))
+  }
+  reference <- score(lm(mpg ~ f + wt, data = df, contrasts = coding), "lm")
+  for (f in list(mpg ~ f + wt, mpg ~ 0 + f + wt)) {
+    fit <- glmmTMB::glmmTMB(f, data = df, contrasts = coding)
+    expect_equal(score(fit, "glmmTMB"), reference)
+  }
+})
+
+test_that("a custom engine's fit() receives everything but the pruned terms", {
+  seen <- list()
+  eng <- list(
+    fit = function(formula, data, ...) {
+      seen[[length(seen) + 1L]] <<- formula
+      lm(formula, data)
+    },
+    diagnostics = function(model, fixed_effects) {
+      setNames(ifelse(fixed_effects == "hp", 10, 1), fixed_effects)
+    }
+  )
+  modelPrune(mpg ~ wt + hp + offset(qsec) - 1, data = mtcars, engine = eng, limit = 5)
+  expect_equal(seen, list(mpg ~ 0 + wt + hp + offset(qsec), mpg ~ 0 + wt + offset(qsec)),
+               ignore_attr = TRUE)
+})
