@@ -1,9 +1,16 @@
 # corrselect (development version)
 
+## New Features
+
+- **modelPrune**: new argument `marginality` (default `TRUE`). A term is no longer removed while a higher-order term containing it is still in the model, the rule `stats::drop.scope()` applies for `drop1()` and `step()`; before, `y ~ x1 * x2 + x3` could lose `x1` and keep `x1:x2`. The worst predictor that is free to leave is removed, and when every predictor over the limit is held by an interaction, that interaction is removed first. A term contained in a `force_in` interaction is retained with it. Results for formulas with interactions may differ from previous versions; `marginality = FALSE` removes every term on its own diagnostic, as before.
+- **modelPrune**: `weights`, `subset`, `offset`, `etastart` and `mustart` passed through `...` may refer to columns of `data` by name (`weights = w`, `subset = x > 0`), as in `lm()`; this failed with "object not found". Vectors (`weights = data$w`) work as before. Custom engines receive these arguments as evaluated vectors.
+
 ## Bug Fixes
 
+- **assocSelect / corrPrune**: Cramer's V was `NA` whenever a factor carried a level with no observations among the rows used, which stopped both functions with "Association matrix contains NA values". This happened when a level occurred only in rows dropped for missing values, and in `corrPrune(by = ...)` whenever one group was missing a level. Cramer's V is now computed over the observed levels, as `stats::chisq.test(x, y)` does and as eta has been since 3.3.0.
+- **modelPrune**: with an interaction left in the model after one of its main effects was removed, the refit labels the interaction in a different order (`x2:x1`), its diagnostic was not found ("Could not find columns for predictor") and it was removed as undefined. Terms are now matched independently of the order of their components.
 - **modelPrune**: `offset()` terms and a removed intercept (`y ~ 0 + x`, `y ~ x - 1`) were dropped when the formula was rebuilt for fitting, so every fit, including the returned `final_model`, was a model with an intercept and without the offset. Both are now carried into every refit, and offset variables are kept in the returned data. For a formula without an intercept the diagnostics are computed on the coding the terms get with an intercept, so the full indicator coding of the first factor is not read as perfect collinearity.
-- **modelPrune**: `weights`, `subset`, `na.action` and `offset` passed through `...` failed for every built-in engine with "..1 used in an incorrect context". They are now forwarded; they are evaluated first, so they are given as vectors (`weights = data$w`).
+- **modelPrune**: `weights`, `subset`, `na.action` and `offset` passed through `...` failed for every built-in engine with "..1 used in an incorrect context". They are now forwarded.
 - **modelPrune**: the rebuilt formula lost the caller's formula environment, so a formula using a function or vector defined inside a calling function failed with "could not find function" or "object not found". A formula term referring to an object outside `data` also made the final column selection fail with "undefined columns selected".
 - **as.data.frame.CorrCombo**: failed with "invalid 'row.names' length" when every subset was a single variable, which is the result whenever all pairs exceed the threshold.
 - **corrPrune**: a single predictor with missing values failed with "argument is of length zero", and without missing values the `n_rows_used` attribute was missing from the result.
