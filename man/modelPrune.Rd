@@ -12,6 +12,7 @@ modelPrune(
   limit = 5,
   force_in = NULL,
   max_steps = NULL,
+  marginality = TRUE,
   ...
 )
 }
@@ -65,10 +66,16 @@ Default: NULL.}
 pruning continues until all diagnostics are below the limit or no more
 removable predictors remain.}
 
+\item{marginality}{Logical. If \code{TRUE} (default), pruning respects the
+marginality principle: a term is never removed while a higher-order term
+containing it (e.g. \code{x1:x2} for \code{x1}) is still in the model. See Details.}
+
 \item{...}{Additional arguments passed to the modeling function (e.g., \code{family}
-for glm/glmer, control parameters for lme4/glmmTMB). They are evaluated
-before being passed on, so \code{weights}, \code{subset} and \code{offset} are given as
-vectors (\code{weights = data$w}), not as bare column names.}
+for glm/glmer, control parameters for lme4/glmmTMB). The model-frame
+arguments \code{weights}, \code{subset}, \code{offset}, \code{etastart} and \code{mustart} may
+refer to columns of \code{data} by name (\code{weights = w}, \code{subset = x > 0}), as
+in \code{lm()}, or be given as vectors (\code{weights = data$w}). Columns of \code{data}
+take precedence over objects of the same name in the calling environment.}
 }
 \value{
 A data.frame containing only the retained fixed-effect predictors
@@ -140,6 +147,19 @@ that factor's subspace.
 
 \strong{Determinism}: The algorithm is deterministic. Ties in diagnostic values
 are broken by removing the predictor that appears last in the formula.
+
+\strong{Marginality}: With \code{marginality = TRUE}, a term can only be removed if
+it is not contained in another term still in the model, the rule
+\code{stats::drop.scope()} applies for \code{drop1()} and \code{step()}. At each step the
+predictor with the worst diagnostic among those free to leave is removed.
+When every predictor over the limit is a lower-order term of an
+interaction that is still present, the interaction containing the worst
+of them is removed instead (the one with the worst diagnostic if there are
+several), and the lower-order terms are reconsidered in the next step. A
+model therefore never keeps \code{x1:x2} without \code{x1} and \code{x2}. A term
+contained in a \code{force_in} interaction is retained like the interaction
+itself. With \code{marginality = FALSE} every term is removed on its own
+diagnostic alone.
 
 \strong{Force-in Constraints}: If variables in \code{force_in} violate the diagnostic
 threshold, the function will error. This ensures that the constraint is

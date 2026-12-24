@@ -41,10 +41,15 @@
 #' @param max_steps Integer. Maximum number of pruning iterations. If NULL (default),
 #'   pruning continues until all diagnostics are below the limit or no more
 #'   removable predictors remain.
+#' @param marginality Logical. If `TRUE` (default), pruning respects the
+#'   marginality principle: a term is never removed while a higher-order term
+#'   containing it (e.g. `x1:x2` for `x1`) is still in the model. See Details.
 #' @param ... Additional arguments passed to the modeling function (e.g., `family`
-#'   for glm/glmer, control parameters for lme4/glmmTMB). They are evaluated
-#'   before being passed on, so `weights`, `subset` and `offset` are given as
-#'   vectors (`weights = data$w`), not as bare column names.
+#'   for glm/glmer, control parameters for lme4/glmmTMB). The model-frame
+#'   arguments `weights`, `subset`, `offset`, `etastart` and `mustart` may
+#'   refer to columns of `data` by name (`weights = w`, `subset = x > 0`), as
+#'   in `lm()`, or be given as vectors (`weights = data$w`). Columns of `data`
+#'   take precedence over objects of the same name in the calling environment.
 #'
 #' @return A data.frame containing only the retained fixed-effect predictors
 #'   (and response), plus any random-effect grouping/slope variables for
@@ -108,6 +113,19 @@
 #' **Determinism**: The algorithm is deterministic. Ties in diagnostic values
 #' are broken by removing the predictor that appears last in the formula.
 #'
+#' **Marginality**: With `marginality = TRUE`, a term can only be removed if
+#' it is not contained in another term still in the model, the rule
+#' `stats::drop.scope()` applies for `drop1()` and `step()`. At each step the
+#' predictor with the worst diagnostic among those free to leave is removed.
+#' When every predictor over the limit is a lower-order term of an
+#' interaction that is still present, the interaction containing the worst
+#' of them is removed instead (the one with the worst diagnostic if there are
+#' several), and the lower-order terms are reconsidered in the next step. A
+#' model therefore never keeps `x1:x2` without `x1` and `x2`. A term
+#' contained in a `force_in` interaction is retained like the interaction
+#' itself. With `marginality = FALSE` every term is removed on its own
+#' diagnostic alone.
+#'
 #' **Force-in Constraints**: If variables in `force_in` violate the diagnostic
 #' threshold, the function will error. This ensures that the constraint is
 #' feasible before pruning begins.
@@ -165,6 +183,7 @@ modelPrune <- function(
   limit      = 5,
   force_in   = NULL,
   max_steps  = NULL,
+  marginality = TRUE,
   ...
 ) {
 
@@ -273,6 +292,29 @@ modelPrune <- function(
     }
   }
 
+  # Check marginality
+  if (!is.logical(marginality) || length(marginality) != 1L || is.na(marginality)) {
+    stop("'marginality' must be TRUE or FALSE")
+  }
+
+  # ===========================================================================
+  # Resolve arguments forwarded to the fitting function
+  # ===========================================================================
+
+  # A model-frame argument that names columns of `data` is evaluated in
+  # `data`, the way model.frame() evaluates it for a direct lm() call. Every
+  # other argument is forced as an ordinary promise, in the environment it
+  # was written in.
+  dot_exprs <- as.list(substitute(list(...)))[-1L]
+  dots <- vector("list", length(dot_exprs))
+  names(dots) <- names(dot_exprs)
+  for (i in seq_along(dot_exprs)) {
+    in_data <- !is.null(names(dot_exprs)) &&
+      names(dot_exprs)[i] %in% .model_frame_args &&
+      .refers_to_columns(dot_exprs[[i]], names(data))
+    dots[i] <- list(if (in_data) eval(dot_exprs[[i]], data, parent.frame()) else ...elt(i))
+  }
+
   # ===========================================================================
   # Engine availability check (built-in engines only)
   # ===========================================================================
@@ -335,7 +377,7 @@ modelPrune <- function(
     offsets = parsed$offsets, has_intercept = parsed$has_intercept, env = parsed$env
   )
 
-  fit_result <- .fit_model(current_formula, data, engine, ...)
+  fit_result <- .fit_model(current_formula, data, engine, dots)
   model <- fit_result$model
 
   # ===========================================================================
@@ -406,41 +448,29 @@ modelPrune <- function(
       }
     }
 
-    # Identify removable variables (exclude force_in)
-    removable <- setdiff(names(violations), force_in)
+    # Term to remove: the worst violating term that may leave the model, or
+    # the interaction that has to leave before it can.
+    worst_var <- .select_term_to_remove(
+      violations, diagnostics, current_fixed, force_in,
+      if (marginality) parsed$contained_in
+    )
 
-    if (length(removable) == 0) {
+    if (is.null(worst_var)) {
       # Check if we're trying to remove everything (all variables have NA/Inf)
       if (all(is.na(diagnostics) | is.infinite(diagnostics))) {
         warning("All diagnostic values are NA or Inf. Cannot compute VIF properly. Stopping pruning.")
         break
       }
-      stop("Cannot satisfy criterion: only force_in variables remain and they violate the threshold")
+      held_by_force_in <- marginality &&
+        any(parsed$contained_in[current_fixed, intersect(force_in, current_fixed)])
+      stop("Cannot satisfy criterion: only force_in variables remain and they violate the threshold",
+           if (held_by_force_in) " (a term contained in a force_in interaction is retained with it)")
     }
 
     # If we would remove all variables, stop instead
     if (length(current_fixed) - 1 < 1) {
       warning("Pruning would remove all predictors. Stopping with current set.")
       break
-    }
-
-    # Select worst variable (highest diagnostic value)
-    # Tie-breaking: choose last in formula order
-    # Handle Inf and NA by treating them as worse than any finite value
-    removable_vals <- violations[removable]
-    finite_vals <- removable_vals[is.finite(removable_vals)]
-
-    if (length(finite_vals) == 0) {
-      # All candidates are NA/Inf (e.g. a constant predictor's undefined
-      # VIF) -- select any of them (prefer last in formula order) directly,
-      # rather than calling max(na.rm = TRUE) on a vector that is entirely
-      # NA/Inf, which raises base R's own "no non-missing arguments" warning.
-      inf_or_na <- removable[is.infinite(removable_vals) | is.na(removable_vals)]
-      worst_var <- inf_or_na[length(inf_or_na)]
-    } else {
-      worst_val <- max(finite_vals)
-      candidates <- removable[!is.na(removable_vals) & removable_vals == worst_val]
-      worst_var <- candidates[length(candidates)]  # Last in order
     }
 
     # Remove worst variable
@@ -452,7 +482,7 @@ modelPrune <- function(
       response_var, current_fixed, parsed$random_effects,
       offsets = parsed$offsets, has_intercept = parsed$has_intercept, env = parsed$env
     )
-    fit_result <- .fit_model(current_formula, data, engine, ...)
+    fit_result <- .fit_model(current_formula, data, engine, dots)
     model <- fit_result$model
 
     # Recompute diagnostics
@@ -535,10 +565,19 @@ modelPrune <- function(
     character(1)
   )
 
+  # contained_in[a, b] is TRUE when fixed-effect term `a` is marginal to term
+  # `b`: every variable of `a` also appears in `b` (x1 in x1:x2). Read from
+  # the terms object's variable-by-term incidence matrix, as
+  # stats::drop.scope() does.
+  incidence <- attr(terms_obj, "factors")[, fixed_effects, drop = FALSE] > 0
+  contained_in <- crossprod(incidence * 1) == colSums(incidence)
+  diag(contained_in) <- FALSE
+
   list(
     response = response,
     response_vars = response_vars,
     fixed_effects = fixed_effects,
+    contained_in = contained_in,
     random_effects = random_effects,
     has_random = length(random_effects) > 0,
     offsets = offsets,
@@ -584,20 +623,89 @@ modelPrune <- function(
   as.formula(paste(response, "~", rhs), env = env)
 }
 
-#' Fit model using specified engine
+#' Orders diagnostic values from worst to best: undefined (NA) and infinite
+#' values first, then decreasing; ties go to the term that appears later in
+#' the formula. Returns indices into `values`, which is in formula order.
 #' @noRd
-.fit_model <- function(formula, data, engine, ...) {
+.worst_first <- function(values) {
+  finite <- is.finite(values)
+  order(finite, -ifelse(finite, values, 0), -seq_along(values))
+}
+
+#' Picks the term the pruning loop removes next, or NULL when none of the
+#' violating terms can leave the model.
+#'
+#' `violations` holds the diagnostics of the terms over the limit and
+#' `diagnostics` those of every term in `current_fixed`, both in formula
+#' order. Terms named in `force_in` never leave. With `contained_in = NULL`
+#' the worst violating term is returned.
+#'
+#' With `contained_in` supplied (the term containment matrix from
+#' .parse_formula()), a term marginal to another term still in the model
+#' cannot leave before it, as in stats::drop.scope(). The worst violating
+#' term that is free to leave is returned. When every violating term is held
+#' by an interaction, the interaction holding the worst of them has to go
+#' first: of the terms containing it that are themselves contained in no
+#' other remaining term, the one with the worst diagnostic is returned. A
+#' violating term held by a `force_in` interaction is passed over.
+#' @noRd
+.select_term_to_remove <- function(violations, diagnostics, current_fixed, force_in,
+                                   contained_in = NULL) {
+  candidates <- setdiff(names(violations)[.worst_first(violations)], force_in)
+  if (is.null(contained_in)) {
+    return(if (length(candidates) > 0L) candidates[1L])
+  }
+
+  held <- contained_in[current_fixed, current_fixed, drop = FALSE]
+  is_marginal <- setNames(apply(held, 1L, any), current_fixed)
+
+  free <- candidates[!is_marginal[candidates]]
+  if (length(free) > 0L) return(free[1L])
+
+  for (candidate in candidates) {
+    containing <- current_fixed[held[candidate, ]]
+    if (any(containing %in% force_in)) next
+    top <- containing[!is_marginal[containing]]
+    return(top[.worst_first(diagnostics[top])[1L]])
+  }
+  NULL
+}
+
+#' Arguments the fitting functions evaluate as part of the model frame, i.e.
+#' in `data` before the calling environment.
+#' @noRd
+.model_frame_args <- c("weights", "subset", "offset", "etastart", "mustart")
+
+#' Whether evaluating `expr` looks up one of `columns` as a variable. Function
+#' names and the name on the right of `$` or `@` are not variable lookups.
+#' @noRd
+.refers_to_columns <- function(expr, columns) {
+  if (is.symbol(expr)) return(as.character(expr) %in% columns)
+  if (!is.call(expr)) return(FALSE)
+
+  head <- expr[[1L]]
+  args <- as.list(expr)[-1L]
+  if (is.symbol(head) && as.character(head) %in% c("$", "@")) args <- args[1L]
+
+  (is.call(head) && .refers_to_columns(head, columns)) ||
+    any(vapply(args, .refers_to_columns, logical(1), columns = columns))
+}
+
+#' Fit model using specified engine. `dots` holds the already-evaluated
+#' additional arguments for the fitting function.
+#' @noRd
+.fit_model <- function(formula, data, engine, dots = list()) {
   # Determine if custom engine
   is_custom <- is.list(engine)
   engine_name <- if (is_custom) engine$name else engine
 
   model <- tryCatch({
     if (is_custom) {
-      # Custom engine: call user-provided fit function
-      engine$fit(formula, data, ...)
+      # Custom engine: fit(formula, data, ...), matched by position since
+      # only the order of its first two parameters is part of the contract
+      .call_fitter(engine$fit, formula, data, dots, arg_names = NULL)
     } else {
       # Built-in engine
-      dots <- list(...)
       fitter <- switch(engine,
         lm = quote(stats::lm),
         glm = quote(stats::glm),
@@ -614,8 +722,10 @@ modelPrune <- function(
   list(model = model)
 }
 
-#' Calls a built-in fitting function (`fitter`, a quoted `pkg::fun`) on
-#' `formula` and `data`, forwarding the already-evaluated `dots`.
+#' Calls a fitting function (`fitter`, a quoted `pkg::fun` or a function) on
+#' `formula` and `data`, forwarding the already-evaluated `dots`. `arg_names`
+#' names the formula and data arguments in the call; NULL passes them by
+#' position.
 #'
 #' The fitting functions build their model frame by re-evaluating their own
 #' matched call, and `model.frame()` evaluates the arguments that belong to
@@ -627,7 +737,7 @@ modelPrune <- function(
 #' variable placed in an environment that sits between the formula and its
 #' original environment, where both evaluations can resolve it.
 #' @noRd
-.call_fitter <- function(fitter, formula, data, dots) {
+.call_fitter <- function(fitter, formula, data, dots, arg_names = c("formula", "data")) {
   call_env <- new.env(parent = environment(formula))
 
   if (length(dots) > 0L) {
@@ -639,14 +749,16 @@ modelPrune <- function(
 
   call_env$.fit_formula <- formula
   call_env$.fit_data <- data
+  if (is.function(fitter)) {
+    call_env$.fit_fun <- fitter
+    fitter <- quote(.fit_fun)
+  }
 
   dot_args <- lapply(seq_along(dots), function(i) bquote(.fit_dots[[.(i)]]))
   names(dot_args) <- names(dots)
 
-  eval(
-    as.call(c(list(fitter, formula = quote(.fit_formula), data = quote(.fit_data)), dot_args)),
-    call_env
-  )
+  model_args <- setNames(list(quote(.fit_formula), quote(.fit_data)), arg_names)
+  eval(as.call(c(list(fitter), model_args, dot_args)), call_env)
 }
 
 #' Compute diagnostics for fixed effects
@@ -859,14 +971,32 @@ modelPrune <- function(
   )
 }
 
+#' Order-free identity of a term label: the components of an interaction,
+#' sorted. `terms()` writes an interaction's components in the order their
+#' variables first appear in the formula, so the same term is labelled
+#' "x1:x2" in `y ~ x1 + x2 + x1:x2` and "x2:x1" in `y ~ x2 + x1:x2`.
+#' @noRd
+.term_key <- function(label) {
+  components <- function(e) {
+    if (is.call(e) && identical(e[[1L]], quote(`:`))) {
+      c(components(e[[2L]]), components(e[[3L]]))
+    } else {
+      paste(deparse(e, width.cutoff = 500L), collapse = " ")
+    }
+  }
+  paste(sort(components(str2lang(label)), method = "radix"), collapse = ":")
+}
+
 #' Design-matrix columns belonging to a fixed-effect term, resolved via
 #' `attr(X, "assign")` (which `stats::model.matrix()` sets to the 1-based
 #' position of each column's originating term in `term_labels`). This is
 #' exact regardless of term name collisions -- unlike a name-prefix match
 #' (e.g. `grep("^x1", ...)`), which also matches an unrelated "x10" column.
+#' Terms are compared by .term_key(), since a refit without one of an
+#' interaction's main effects can label the interaction in a different order.
 #' @noRd
 .design_columns_for_predictor <- function(X, term_labels, assign_vec, pred) {
-  term_idx <- match(pred, term_labels)
+  term_idx <- match(.term_key(pred), vapply(term_labels, .term_key, character(1)))
   if (is.na(term_idx)) return(character(0))
   colnames(X)[assign_vec == term_idx]
 }

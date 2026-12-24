@@ -2565,3 +2565,180 @@ test_that("modelPrune evaluates the formula in the caller's formula environment"
   # `outside` is not a column of `data`, so it cannot be returned
   expect_equal(names(res), c("mpg", "disp", "hp"))
 })
+
+test_that("modelPrune evaluates model-frame arguments in ... in data, as lm() does", {
+  df <- mtcars
+  set.seed(304)
+  df$w <- runif(nrow(df), 0.5, 2)
+  # A vector of the same name in the calling environment: the column wins.
+  w <- rep(1, nrow(df))
+
+  res <- modelPrune(mpg ~ cyl + disp + hp, data = df, weights = w, limit = 50)
+  expect_equal(attr(res, "selected_vars"), c("cyl", "disp", "hp"))
+  expect_equal(coef(attr(res, "final_model")),
+               coef(lm(mpg ~ cyl + disp + hp, data = df, weights = w)))
+  expect_false(isTRUE(all.equal(coef(attr(res, "final_model")),
+                                coef(lm(mpg ~ cyl + disp + hp, data = df)))))
+
+  res_expr <- modelPrune(mpg ~ cyl + disp + hp, data = df, weights = w^2,
+                         subset = cyl > 4 & df$hp > 100, limit = 50)
+  ref_expr <- lm(mpg ~ cyl + disp + hp, data = df, weights = w^2,
+                 subset = cyl > 4 & df$hp > 100)
+  expect_equal(coef(attr(res_expr, "final_model")), coef(ref_expr))
+  expect_equal(nobs(attr(res_expr, "final_model")), nobs(ref_expr))
+
+  res_glm <- modelPrune(carb ~ cyl + disp, data = df, engine = "glm",
+                        family = poisson, offset = log(wt), limit = 50)
+  ref_glm <- glm(carb ~ cyl + disp, data = df, family = poisson, offset = log(wt))
+  expect_equal(coef(attr(res_glm, "final_model")), coef(ref_glm))
+
+  # A name that is not a column still resolves where the call was written,
+  # including through a wrapper that passes ... on.
+  wrapper <- function(...) modelPrune(mpg ~ cyl + disp + hp, data = df, limit = 50, ...)
+  outer <- function() {
+    local_w <- seq_len(nrow(df))
+    wrapper(weights = local_w)
+  }
+  expect_equal(coef(attr(outer(), "final_model")),
+               coef(lm(mpg ~ cyl + disp + hp, data = df, weights = seq_len(nrow(df)))))
+
+  # The name after `$` is not a variable lookup: `other$w` is the outside
+  # vector even though `w` is also a column.
+  other <- list(w = rep(1, nrow(df)))
+  res_dollar <- modelPrune(mpg ~ cyl + disp + hp, data = df, weights = other$w, limit = 50)
+  expect_equal(coef(attr(res_dollar, "final_model")),
+               coef(lm(mpg ~ cyl + disp + hp, data = df)))
+
+  skip_if_not_installed("lme4")
+  sleep <- lme4::sleepstudy
+  set.seed(305)
+  sleep$x2 <- rnorm(nrow(sleep))
+  sleep$w <- runif(nrow(sleep), 0.5, 2)
+  res_lmer <- modelPrune(Reaction ~ Days + x2 + (1 | Subject), data = sleep,
+                         engine = "lme4", weights = w)
+  ref_lmer <- lme4::lmer(Reaction ~ Days + x2 + (1 | Subject), data = sleep, weights = w)
+  expect_equal(lme4::fixef(attr(res_lmer, "final_model")), lme4::fixef(ref_lmer))
+})
+
+test_that("modelPrune passes model-frame arguments naming columns to a custom engine as vectors", {
+  df <- mtcars
+  seen <- NULL
+  eng <- list(
+    fit = function(f, d, ...) {
+      seen <<- list(...)
+      lm(f, d)
+    },
+    diagnostics = function(model, fixed_effects) setNames(rep(1, length(fixed_effects)), fixed_effects)
+  )
+  modelPrune(mpg ~ cyl + disp, data = df, engine = eng, weights = wt, control = "kept")
+  expect_equal(seen, list(weights = df$wt, control = "kept"))
+})
+
+test_that(".refers_to_columns finds variable lookups only", {
+  refers <- corrselect:::.refers_to_columns
+  expect_true(refers(quote(w), c("w", "x")))
+  expect_true(refers(quote(log(x) > 2 & z), "x"))
+  expect_true(refers(quote(m[, w]), "w"))
+  expect_true(refers(quote(w$a), "w"))
+  expect_false(refers(quote(d$w), "w"))
+  expect_false(refers(quote(d@w), "w"))
+  expect_false(refers(quote(w(z)), "w"))
+  expect_false(refers(quote(m[, 1]), "w"))
+  expect_false(refers(1:3, "w"))
+})
+
+test_that("modelPrune never removes a main effect while its interaction stays", {
+  set.seed(306)
+  n <- 200
+  df <- data.frame(x2 = rnorm(n), x3 = rnorm(n))
+  df$x1 <- df$x2 + df$x3 + rnorm(n, sd = 0.05)
+  df$y <- rnorm(n)
+
+  # x1, x2 and x3 are jointly collinear and x1, with the largest variance,
+  # has the worst VIF, but x1 and x2 are held by x1:x2; x3 is the only
+  # violating term free to leave.
+  vif_full <- corrselect:::.compute_vif(
+    lm(y ~ x1 * x2 + x3, df), "lm", c("x1", "x2", "x3", "x1:x2")
+  )
+  expect_gt(vif_full[["x1"]], vif_full[["x3"]])
+
+  res <- modelPrune(y ~ x1 * x2 + x3, data = df, limit = 5)
+  expect_equal(attr(res, "removed_vars"), "x3")
+  expect_equal(attr(res, "selected_vars"), c("x1", "x2", "x1:x2"))
+
+  # Without the rule the main effect goes and the interaction stays; the
+  # refit labels it x2:x1 and its diagnostic is still found.
+  res_off <- expect_no_warning(
+    modelPrune(y ~ x1 * x2 + x3, data = df, limit = 5, marginality = FALSE)
+  )
+  expect_equal(attr(res_off, "removed_vars"), "x1")
+  expect_equal(attr(res_off, "selected_vars"), c("x2", "x3", "x1:x2"))
+
+  expect_error(modelPrune(y ~ x1 * x2, data = df, marginality = NA), "'marginality'")
+})
+
+test_that("modelPrune removes the interaction first when every violating term is held by it", {
+  # Uncentred positive predictors: the main effects and the product are all
+  # collinear, and no violating term other than the interaction is free.
+  res <- modelPrune(mpg ~ cyl * disp + qsec, data = mtcars, limit = 5)
+  removed <- attr(res, "removed_vars")
+  expect_equal(removed[1], "cyl:disp")
+  kept <- attr(res, "selected_vars")
+  for (term in grep(":", kept, value = TRUE)) {
+    expect_true(all(strsplit(term, ":", fixed = TRUE)[[1]] %in% kept))
+  }
+
+  # Three-way model: at every step the removed term is contained in no term
+  # that is still present.
+  res3 <- modelPrune(mpg ~ cyl * disp * hp, data = mtcars, limit = 5)
+  removed3 <- attr(res3, "removed_vars")
+  contained_in <- corrselect:::.parse_formula(mpg ~ cyl * disp * hp, mtcars)$contained_in
+  remaining <- colnames(contained_in)
+  for (term in removed3) {
+    expect_false(any(contained_in[term, remaining]))
+    remaining <- setdiff(remaining, term)
+  }
+  expect_equal(removed3[1], "cyl:disp:hp")
+})
+
+test_that("modelPrune retains terms contained in a force_in interaction", {
+  set.seed(307)
+  n <- 200
+  df <- data.frame(x1 = rnorm(n), x2 = rnorm(n))
+  df$x3 <- df$x1 + rnorm(n, sd = 0.05)
+  df$y <- rnorm(n)
+
+  res <- modelPrune(y ~ x3 + x1 * x2, data = df, limit = 5, force_in = "x1:x2")
+  expect_equal(attr(res, "removed_vars"), "x3")
+
+  # x1 and x3 both violate; x3 is forced in and x1 is held by the forced
+  # interaction, so nothing can leave.
+  expect_error(
+    modelPrune(y ~ x3 + x1 * x2, data = df, limit = 5, force_in = c("x1:x2", "x2")),
+    NA
+  )
+  expect_error(
+    modelPrune(y ~ x1 * x2 + x1 * x3, data = df, limit = 5,
+               force_in = c("x1:x2", "x1:x3")),
+    "force_in"
+  )
+})
+
+test_that(".select_term_to_remove follows drop.scope()", {
+  parsed <- corrselect:::.parse_formula(y ~ a * b + c, data.frame(y = 1, a = 1, b = 1, c = 1))
+  terms_all <- parsed$fixed_effects
+  diag_all <- c(a = 9, b = 8, c = 7, "a:b" = 2)
+  pick <- function(violations, force_in = NULL, contained_in = parsed$contained_in) {
+    corrselect:::.select_term_to_remove(violations, diag_all, terms_all, force_in, contained_in)
+  }
+
+  expect_setequal(drop.scope(y ~ a * b + c), c("c", "a:b"))
+  expect_equal(pick(diag_all[c("a", "b", "c")]), "c")
+  expect_equal(pick(diag_all[c("a", "b")]), "a:b")
+  expect_null(pick(diag_all[c("a", "b")], force_in = "a:b"))
+  expect_equal(pick(diag_all[c("a", "b", "c")], contained_in = NULL), "a")
+  expect_equal(pick(diag_all[c("a", "b", "c")], force_in = "a", contained_in = NULL), "b")
+  # Ties go to the term later in the formula; undefined values count as worst.
+  expect_equal(pick(c(a = 5, b = 5, c = 5), contained_in = NULL), "c")
+  expect_equal(pick(c(a = NA, b = Inf, c = 5)[1:2], contained_in = NULL), "b")
+})
