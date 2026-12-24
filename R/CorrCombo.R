@@ -291,11 +291,16 @@ as.data.frame.CorrCombo <- function(x, row.names = NULL, optional = FALSE, ...) 
   }
 
   max_len <- max(lengths(x@subset_list))
-  mat <- t(vapply(
-    x@subset_list,
-    function(s) c(s, rep(NA_character_, max_len - length(s))),
-    FUN.VALUE = character(max_len)
-  ))
+  # One row per subset. Filled through matrix() rather than t(vapply()):
+  # vapply() returns a plain vector, not a 1-row matrix, when every subset is
+  # a single variable (max_len == 1), and t() of that vector is one row
+  # holding all subsets instead of one row per subset.
+  mat <- matrix(
+    unlist(lapply(x@subset_list,
+                  function(s) c(s, rep(NA_character_, max_len - length(s)))),
+           use.names = FALSE),
+    nrow = n, ncol = max_len, byrow = TRUE
+  )
 
   df <- as.data.frame(mat,
                       optional = optional,

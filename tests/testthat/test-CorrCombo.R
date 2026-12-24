@@ -596,3 +596,14 @@ test_that("CorrCombo cor_method property is accessible", {
 
   expect_equal(combo@cor_method, "kendall")
 })
+
+test_that("as.data.frame() returns one row per subset when every subset is a single variable", {
+  m <- matrix(0.9, 3, 3, dimnames = list(c("a", "b", "c"), c("a", "b", "c")))
+  diag(m) <- 1
+  res <- MatSelect(m, threshold = 0.5)
+  expect_length(res@subset_list, 3)
+
+  df <- as.data.frame(res)
+  expect_equal(dim(df), c(3L, 1L))
+  expect_equal(df$VarName01, c("a", "b", "c"))
+})
