@@ -811,29 +811,40 @@ test_that("assocSelect errors clearly on a single-row data frame with no missing
   expect_error(assocSelect(df, threshold = 0.7), "complete-case rows")
 })
 
-test_that("assocSelect NA in association matrix triggers error", {
-  # Regression test for issue #37: this test used to run assocSelect() on
-  # two clean numeric columns and only assert the call didn't error --
-  # never constructing NA-producing input, despite its name and its own
-  # comment claiming the NA-triggers-an-error path was "difficult to
-  # trigger directly". It would have kept passing even if the
-  # anyNA(mat) -> stop() branch it's named after were deleted entirely.
-  #
-  # Real repro: assocSelect() calls droplevels() on factor columns before
-  # removing rows with missing values, so a factor level that only occurs
-  # in a row later dropped for missing data survives as a declared-but-
-  # unobserved level. Cramer's V's contingency table then has an all-zero
-  # row/column for that level, which is undefined, not 0.
+test_that("assocSelect computes Cramer's V over the observed levels when a level occurs only in a row dropped for missing values", {
+  # Level "C" of cat1 occurs only in the row whose cat2 is missing. Once that
+  # row is dropped the level has no observations; the association is that of
+  # the remaining 2x2 table, as stats::chisq.test(x, y) computes it.
   set.seed(3006)
   df <- data.frame(
     cat1 = factor(c("A", "A", "B", "B", "B", "C", rep("A", 14)), levels = c("A", "B", "C")),
     cat2 = factor(c("X", "Y", "X", "Y", "X", NA, sample(c("X", "Y"), 14, TRUE)))
   )
 
-  expect_warning(
-    expect_error(assocSelect(df, threshold = 0.9), "NA values"),
-    "Removed"
+  ok <- complete.cases(df)
+  chi2 <- suppressWarnings(chisq.test(df$cat1[ok], df$cat2[ok], correct = FALSE))$statistic
+  v_ref <- sqrt(as.numeric(chi2) / sum(ok))
+
+  res <- expect_warning(assocSelect(df, threshold = 1), "Removed 1 row")
+  expect_equal(res@avg_corr[1], v_ref, tolerance = 1e-8)
+
+  # The same value whether the unobserved level is declared or not.
+  x <- df$cat1[ok]
+  y <- df$cat2[ok]
+  expect_equal(
+    corrselect:::.pairwise_assoc_value(x, y, "cramersv", "factor", "factor"),
+    corrselect:::.pairwise_assoc_value(droplevels(x), droplevels(y), "cramersv", "factor", "factor")
   )
+})
+
+test_that("assocSelect stops when the association matrix contains NA", {
+  skip_if_not_installed("testthat", "3.2.0")
+  df <- data.frame(
+    cat1 = factor(rep(c("A", "B"), 10)),
+    cat2 = factor(rep(c("X", "Y", "Y", "X", "X"), 4))
+  )
+  local_mocked_bindings(.pairwise_assoc_value = function(...) NA_real_)
+  expect_error(assocSelect(df, threshold = 0.9), "NA values")
 })
 
 test_that("assocSelect succeeds on clean numeric data (smoke test)", {

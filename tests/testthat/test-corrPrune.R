@@ -1892,12 +1892,11 @@ test_that("corrPrune grouped group_q aggregation matches hand-computed quantiles
   expect_setequal(attr(res_min, "selected_vars"), c("x", "y"))
 })
 
-test_that("corrPrune grouped mode errors on a degenerate contingency table within one group (#55)", {
-  # region has an "East" level that group A never takes, so group A's
-  # region-by-soil table carries an all-zero row and Cramer's V is undefined
-  # there, even though group A had plenty of complete rows. This must not be
-  # silently dropped from the group_q aggregation (which would let
-  # group_q = 1's "holds in all groups" guarantee pass unverified).
+test_that("corrPrune grouped mode computes Cramer's V over the levels observed in each group (#55)", {
+  # region has an "East" level that group A never takes. Group A's
+  # association is that of its North/South-by-soil table (V = 1/3: cells
+  # 1, 2, 2, 1), and it has to enter the group_q aggregate: group B's table
+  # is exactly independent (V = 0), so with group_q = 1 the aggregate is 1/3.
   site   <- rep(c("A", "B"), each = 6)
   region <- factor(c("North", "North", "South", "South", "North", "South",
                      "North", "South", "East",  "East",  "North", "South"),
@@ -1906,11 +1905,35 @@ test_that("corrPrune grouped mode errors on a degenerate contingency table withi
                      "clay", "sand", "clay", "sand", "sand", "clay"))
   df <- data.frame(soil = soil, region = region, site = site)
 
+  in_a <- site == "A"
+  expect_equal(
+    corrselect:::.pairwise_assoc_value(soil[in_a], region[in_a], "cramersv", "factor", "factor"),
+    1 / 3
+  )
+
+  kept_above <- corrPrune(df, threshold = 0.34, by = "site", group_q = 1)
+  expect_setequal(attr(kept_above, "selected_vars"), c("soil", "region"))
+  kept_below <- corrPrune(df, threshold = 0.32, by = "site", group_q = 1)
+  expect_length(attr(kept_below, "selected_vars"), 1L)
+})
+
+test_that("corrPrune grouped mode errors when a pair is undefined within a computed group (#55)", {
+  # An undefined association in a group with enough rows must not be dropped
+  # from the group_q aggregation (which would let group_q = 1's "holds in
+  # all groups" guarantee pass unverified).
+  skip_if_not_installed("testthat", "3.2.0")
+  df <- data.frame(
+    soil   = factor(rep(c("clay", "sand"), 6)),
+    region = factor(rep(c("North", "South", "South"), 4)),
+    site   = rep(c("A", "B"), each = 6)
+  )
+  local_mocked_bindings(.pairwise_assoc_value = function(...) NA_real_)
+
   err <- expect_error(
     corrPrune(df, threshold = 0.9, by = "site", group_q = 1),
     "undefined"
   )
-  # The message has to name both the pair and the group that is degenerate,
+  # The message has to name both the pair and the groups it is undefined in,
   # since which group to drop or coarsen is what the user acts on.
   expect_match(conditionMessage(err), "'soil' and 'region'", fixed = TRUE)
   expect_match(conditionMessage(err), "'A'", fixed = TRUE)
@@ -2218,4 +2241,19 @@ test_that("corrPrune handles a single predictor, with and without missing values
   )
   expect_equal(attr(res_by, "selected_vars"), "x")
   expect_equal(attr(res_by, "n_rows_used"), 5L)
+})
+
+test_that("corrPrune computes Cramer's V over the observed levels when a level occurs only in a row dropped for missing values", {
+  df <- data.frame(
+    f1 = factor(c("a", "b", "a", "b", "a", "b", "a", "b", "a", "c")),
+    f2 = factor(c("x", "x", "y", "y", "x", "y", "y", "x", "y", NA))
+  )
+  ok <- complete.cases(df)
+  chi2 <- suppressWarnings(chisq.test(df$f1[ok], df$f2[ok], correct = FALSE))$statistic
+  v_ref <- sqrt(as.numeric(chi2) / sum(ok))
+
+  res <- expect_warning(corrPrune(df, threshold = v_ref + 0.01), "Removed 1 row")
+  expect_setequal(attr(res, "selected_vars"), c("f1", "f2"))
+  res <- expect_warning(corrPrune(df, threshold = v_ref - 0.01), "Removed 1 row")
+  expect_length(attr(res, "selected_vars"), 1L)
 })

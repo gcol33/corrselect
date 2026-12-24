@@ -493,9 +493,7 @@ corrPrune <- function(
   group_computed <- rows_per_group >= 2
 
   # A cell is genuinely undefined if some *computed* group still produced NA
-  # for that specific pair -- a categorical-categorical pair whose
-  # contingency table is degenerate within that one group -- as distinct from
-  # a skipped group's NA, which is a deliberate, already-warned exclusion.
+  # for that specific pair, as distinct from a skipped group's NA, which is a deliberate, already-warned exclusion.
   # Silently dropping the former from the group_q quantile (as the
   # aggregation below does for the latter) would let group_q = 1's "holds in
   # every group" guarantee pass without that group's association ever
@@ -518,7 +516,7 @@ corrPrune <- function(
               paste(sprintf("'%s'", grps), collapse = ", "))
     }, character(1))
     stop(sprintf(
-      "Association is undefined for %s. %s had enough data to be included, so excluding these pairs from the group_q aggregate would silently skip verifying them. For a categorical-categorical pair this happens when a level of one variable has no observations in that group, leaving an all-zero row or column in the contingency table Cramer's V is computed from. Consider excluding the offending variable, choosing a coarser grouping, or filtering the degenerate group explicitly.",
+      "Association is undefined for %s. %s had enough data to be included, so excluding these pairs from the group_q aggregate would silently skip verifying them. Consider excluding the offending variable, choosing a coarser grouping, or filtering the degenerate group explicitly.",
       paste(bad_pairs, collapse = "; "),
       if (nrow(bad_idx) == 1) "That group" else "Those groups"
     ))

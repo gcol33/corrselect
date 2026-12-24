@@ -142,9 +142,16 @@
       minerva::mine(x, y)$MIC
     },
     cramersv = {
-      tbl <- table(x, y)
-      if (min(dim(tbl)) < 2 || any(rowSums(tbl) == 0) || any(colSums(tbl) == 0)) return(NA_real_)
-      chi2 <- suppressWarnings(stats::chisq.test(tbl, correct = FALSE)$statistic)
+      # Cramer's V is a function of the observed contingency table. A declared
+      # level with no observations has expected count 0 in every cell, so its
+      # chi-squared terms are 0/0; the statistic is defined over the levels
+      # that occur, which is also what stats::chisq.test(x, y) computes (it
+      # re-factors both vectors before tabulating). As for eta below, the rows
+      # seen here are often a subset of the rows the levels were built from
+      # (rows dropped for missing values, one group of corrPrune(by = )).
+      tbl <- table(droplevels(as.factor(x)), droplevels(as.factor(y)))
+      if (min(dim(tbl)) < 2) return(NA_real_)
+      chi2 <- unname(suppressWarnings(stats::chisq.test(tbl, correct = FALSE)$statistic))
       if (length(chi2) == 0 || is.na(chi2)) return(NA_real_)
       sqrt(chi2 / (sum(tbl) * (min(dim(tbl)) - 1)))
     },
@@ -224,10 +231,10 @@
       if (is.null(meth)) stop("No rule for variable-type pair: ", key)
       if (is.null(assoc_methods_used[[key]])) assoc_methods_used[[key]] <- meth
 
-      # An NA here means the association is genuinely undefined (e.g. a
-      # sparse contingency table for Cramer's V), not that the variables are
-      # known to be independent -- left as NA so callers can surface it
-      # explicitly instead of silently treating it as 0 (compatible).
+      # An NA here means the association is genuinely undefined (too few
+      # observations to estimate it), not that the variables are known to be
+      # independent -- left as NA so callers can surface it explicitly
+      # instead of silently treating it as 0 (compatible).
       a <- .pairwise_assoc_value(df[[i]], df[[j]], meth, tx, ty)
       if (!is.na(a)) a <- max(0, min(1, a))
       mat[i, j] <- mat[j, i] <- a
