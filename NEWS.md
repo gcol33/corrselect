@@ -1,3 +1,15 @@
+# corrselect (development version)
+
+## Bug Fixes
+
+- **modelPrune**: `offset()` terms and a removed intercept (`y ~ 0 + x`, `y ~ x - 1`) were dropped when the formula was rebuilt for fitting, so every fit, including the returned `final_model`, was a model with an intercept and without the offset. Both are now carried into every refit, and offset variables are kept in the returned data. For a formula without an intercept the diagnostics are computed on the coding the terms get with an intercept, so the full indicator coding of the first factor is not read as perfect collinearity.
+- **modelPrune**: `weights`, `subset`, `na.action` and `offset` passed through `...` failed for every built-in engine with "..1 used in an incorrect context". They are now forwarded; they are evaluated first, so they are given as vectors (`weights = data$w`).
+- **modelPrune**: the rebuilt formula lost the caller's formula environment, so a formula using a function or vector defined inside a calling function failed with "could not find function" or "object not found". A formula term referring to an object outside `data` also made the final column selection fail with "undefined columns selected".
+- **as.data.frame.CorrCombo**: failed with "invalid 'row.names' length" when every subset was a single variable, which is the result whenever all pairs exceed the threshold.
+- **corrPrune**: a single predictor with missing values failed with "argument is of length zero", and without missing values the `n_rows_used` attribute was missing from the result.
+- **MatSelect**: an infinite entry in `mat` gave "missing value where TRUE/FALSE needed" and `threshold = 1L` (integer) failed in the `CorrCombo` constructor; the first now has its own message and the second is accepted.
+- **corrSubset**: a zero-length numeric `which` gave an unrelated `names` error; it now reports that no subset was selected.
+
 # corrselect 3.3.0
 
 ## Breaking Changes
