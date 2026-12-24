@@ -2197,3 +2197,25 @@ test_that("corrPrune recovers at-most-one-per-block structure across seeds", {
   }
   expect_equal(recovered, n_trials)
 })
+
+test_that("corrPrune handles a single predictor, with and without missing values", {
+  res <- corrPrune(data.frame(x = c(1, 2, 3, 4)))
+  expect_equal(attr(res, "selected_vars"), "x")
+  expect_equal(attr(res, "n_rows_used"), 4L)
+
+  expect_warning(
+    res_na <- corrPrune(data.frame(x = c(1, NA, 3, 4))),
+    "Removed 1 row"
+  )
+  expect_equal(attr(res_na, "selected_vars"), "x")
+  expect_equal(attr(res_na, "n_rows_used"), 3L)
+  expect_equal(nrow(res_na), 4L)
+
+  df <- data.frame(x = c(1, NA, 3, 4, 5, 6), g = rep(c("a", "b"), 3))
+  expect_warning(
+    res_by <- corrPrune(df, by = "g"),
+    "Removed 1 row"
+  )
+  expect_equal(attr(res_by, "selected_vars"), "x")
+  expect_equal(attr(res_by, "n_rows_used"), 5L)
+})

@@ -142,7 +142,7 @@ assocSelect <- function(df,
 
   dropped <- sum(!complete.cases(df))
   if (dropped) {
-    df <- df[complete.cases(df), ]
+    df <- df[complete.cases(df), , drop = FALSE]
     warning(sprintf("Removed %d row%s with missing values.",
                     dropped, if (dropped == 1) "" else "s"))
   }

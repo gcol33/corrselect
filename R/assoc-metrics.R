@@ -313,7 +313,7 @@
 .compute_single_assoc_matrix <- function(df_input, meas, var_types) {
   dropped <- sum(!complete.cases(df_input))
   if (dropped > 0) {
-    df_clean <- df_input[complete.cases(df_input), ]
+    df_clean <- df_input[complete.cases(df_input), , drop = FALSE]
     if (dropped == nrow(df_input)) {
       stop("All rows contain missing values")
     }

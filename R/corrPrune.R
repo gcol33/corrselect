@@ -410,7 +410,7 @@ corrPrune <- function(
   list(
     mat = computed$mat,
     assoc_methods_used = computed$assoc_methods_used,
-    n_rows_used = nrow(data[complete.cases(data), ])
+    n_rows_used = sum(complete.cases(data))
   )
 }
 
