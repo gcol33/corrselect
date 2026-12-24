@@ -399,3 +399,16 @@ test_that("MatSelect orders a fully degenerate matrix reproducibly (#128)", {
   expect_true(all(res@avg_corr == 0))
   expect_equal(unlist(res@subset_list), paste0("v", seq_len(p)))
 })
+
+test_that("MatSelect rejects infinite entries and accepts an integer threshold", {
+  m <- matrix(0.9, 3, 3, dimnames = list(c("a", "b", "c"), c("a", "b", "c")))
+  diag(m) <- 1
+
+  m_inf <- m
+  m_inf[1, 2] <- m_inf[2, 1] <- Inf
+  expect_error(MatSelect(m_inf, threshold = 0.5), "infinite")
+
+  res <- MatSelect(m, threshold = 1L)
+  expect_equal(res@subset_list, list(c("a", "b", "c")))
+  expect_identical(res@threshold, 1)
+})

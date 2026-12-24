@@ -240,3 +240,11 @@ test_that("errors on invalid which argument", {
     "out of bounds"
   )
 })
+
+test_that("corrSubset rejects an empty numeric `which` with a clear message", {
+  m <- matrix(0.2, 3, 3, dimnames = list(c("a", "b", "c"), c("a", "b", "c")))
+  diag(m) <- 1
+  res <- MatSelect(m, threshold = 0.5)
+  expect_error(corrSubset(res, as.data.frame(m), which = integer(0)),
+               "at least one subset")
+})

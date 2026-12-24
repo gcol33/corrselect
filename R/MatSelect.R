@@ -91,6 +91,9 @@ MatSelect <- function(mat,
   if (anyNA(mat)) {
     stop("`mat` must not contain NA.")
   }
+  if (!all(is.finite(mat))) {
+    stop("`mat` must not contain infinite values.")
+  }
   if (!all(abs(diag(mat) - 1) < .MATSELECT_TOL)) {
     stop("Diagonal entries of `mat` must be 1.")
   }
@@ -98,6 +101,9 @@ MatSelect <- function(mat,
     stop("`mat` must be symmetric.")
   }
   .validate_threshold(threshold)
+  # CorrCombo's `threshold` property is a double; an integer `1L` is a valid
+  # threshold value and is stored as one.
+  threshold <- as.numeric(threshold)
   n <- ncol(mat)
 
   # Force-in conversion (names or indices)
