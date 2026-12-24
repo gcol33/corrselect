@@ -12,18 +12,22 @@ export(corrSelect)
 export(corrSubset)
 export(modelPrune)
 importFrom(Rcpp,sourceCpp)
-importFrom(S7,class_character)
-importFrom(S7,class_double)
-importFrom(S7,class_integer)
-importFrom(S7,class_list)
-importFrom(S7,new_class)
-importFrom(S7,new_property)
-importFrom(stats,as.formula)
-importFrom(stats,complete.cases)
-importFrom(stats,lm)
-importFrom(stats,model.matrix)
-importFrom(stats,quantile)
-importFrom(stats,sd)
-importFrom(stats,setNames)
-importFrom(stats,terms)
+importFrom(S7,
+  class_character,
+  class_double,
+  class_integer,
+  class_list,
+  new_class,
+  new_property
+)
+importFrom(stats,
+  as.formula,
+  complete.cases,
+  lm,
+  model.matrix,
+  quantile,
+  sd,
+  setNames,
+  terms
+)
 useDynLib(corrselect, .registration = TRUE)
